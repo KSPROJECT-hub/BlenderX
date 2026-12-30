@@ -1,0 +1,236 @@
+name: Build BlenderX APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/android.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: blenderx-${{ github.ref }}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buat file build
+        run: |
+          mkdir -p android
+          cat > android/base.txt <<'BX_EOF_0'
+          https://github.com/simfeo/blender.git
+          ee5957e36dc9330f84fa0b8569748f98b05233d9
+          BX_EOF_0
+          cat > android/brand.py <<'BX_EOF_1'
+          #!/usr/bin/env python3
+          """Terapkan identitas BlenderX ke source Blender Android. Pakai: brand.py FOLDER_SOURCE"""
+          import pathlib, sys
+
+          root = pathlib.Path(sys.argv[1])
+          APP = "release/android/app"
+          RES = APP + "/src/main/res"
+
+          def sub(path, old, new):
+              f = root / path
+              text = f.read_text()
+              if text.count(old) != 1:
+                  sys.exit(f"Patch gagal: {path}: {old!r} ditemukan {text.count(old)} kali")
+              f.write_text(text.replace(old, new))
+
+          def write(path, text):
+              (root / path).write_text(text)
+
+          # Nama dan ID aplikasi (bisa terpasang berdampingan dengan Blender lain)
+          sub(RES + "/values/strings.xml", ">Blender<", ">BlenderX<")
+          sub(APP + "/build.gradle", "applicationId = 'org.blender.blender'",
+              "applicationId = 'com.trytanstudio.blenderx'")
+
+          # Tanda tangan: pakai keystore sendiri bila ada; APK tidak debuggable
+          sub(APP + "/build.gradle", "    buildTypes {\n",
+              """    signingConfigs {
+                  blenderx {
+                      if (System.getenv('BX_KEYSTORE')) {
+                          storeFile = file(System.getenv('BX_KEYSTORE'))
+                          storePassword = System.getenv('BX_PASSWORD')
+                          keyAlias = System.getenv('BX_ALIAS')
+                          keyPassword = System.getenv('BX_PASSWORD')
+                      }
+                  }
+              }
+
+              buildTypes {
+          """)
+          sub(APP + "/build.gradle", "signingConfig = signingConfigs.debug",
+              "signingConfig = System.getenv('BX_KEYSTORE') ? signingConfigs.blenderx : signingConfigs.debug")
+          sub(APP + "/build.gradle", "debuggable = true", "debuggable = false")
+
+          # Keamanan: aplikasi lain tidak boleh mengirim argumen (--python-expr) ke BlenderX
+          sub(APP + "/src/main/java/org/blender/blender/BlenderActivity.java",
+              'String extraArguments = intent.getStringExtra("args");',
+              "String extraArguments = null;")
+
+          # Dari resep CI MCOS: minimal Android 12, dan file deskripsi USD ikut dibundel
+          sub("build_files/cmake/platform/platform_android_toolchain.cmake",
+              "set(ANDROID_PLATFORM android-29)", "set(ANDROID_PLATFORM android-31)")
+          sub("build_files/cmake/platform/platform_android_stage.cmake",
+              'message(STATUS "Gradle staging: Runtime files staged")',
+              '''if(EXISTS "${INSTALL_TARGET_DIR}/../lib/usd/plugInfo.json")
+            file(COPY "${INSTALL_TARGET_DIR}/../lib/usd" DESTINATION "${assets_dir}/extract/lib/")
+          elseif(EXISTS "${INSTALL_TARGET_DIR}/datafiles/usd/plugInfo.json")
+            file(COPY "${INSTALL_TARGET_DIR}/datafiles/usd" DESTINATION "${assets_dir}/extract/lib/")
+          endif()
+          message(STATUS "Gradle staging: Runtime files staged")''')
+
+          # Ikon: huruf X
+          def icon(color):
+              return f'''<vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="{color}" android:strokeWidth="11"
+                  android:strokeLineCap="round" android:pathData="M36,36L72,72M72,36L36,72"/>
+          </vector>
+          '''
+          write(RES + "/drawable/ic_launcher_foreground.xml", icon("#FF8A1F"))
+          write(RES + "/drawable/ic_launcher_monochrome.xml", icon("#FFFFFF"))
+
+          # Watermark di 3D Viewport
+          write("scripts/startup/blenderx_watermark.py", '''# SPDX-License-Identifier: GPL-2.0-or-later
+          import blf
+          import bpy
+
+          _handle = None
+
+
+          def _draw():
+              region = bpy.context.region
+              scale = bpy.context.preferences.system.ui_scale
+              text = "BlenderX  |  Trytan Studio"
+              blf.size(0, 13 * scale)
+              width, _ = blf.dimensions(0, text)
+              blf.color(0, 1.0, 1.0, 1.0, 0.45)
+              blf.position(0, (region.width - width) / 2, 12 * scale, 0)
+              blf.draw(0, text)
+
+
+          def register():
+              global _handle
+              _handle = bpy.types.SpaceView3D.draw_handler_add(_draw, (), 'WINDOW', 'POST_PIXEL')
+
+
+          def unregister():
+              global _handle
+              if _handle:
+                  bpy.types.SpaceView3D.draw_handler_remove(_handle, 'WINDOW')
+                  _handle = None
+          ''')
+          print("Identitas BlenderX diterapkan.")
+          BX_EOF_1
+          cat > android/build.sh <<'BX_EOF_2'
+          #!/usr/bin/env bash
+          # build.sh FOLDER_KERJA   -> out/BlenderX.apk
+          # Diadaptasi dari android/build.sh milik MCOperatingSystem/Blender (GPL).
+          set -euo pipefail
+          here=$(cd "$(dirname "$0")" && pwd)
+          work=$(mkdir -p "$1" && cd "$1" && pwd)
+          { read -r url; read -r commit; } < "$here/base.txt"
+
+          fetch() { # url commit folder
+            git init -q "$3"
+            git -C "$3" config credential.https://projects.blender.org.helper '!f() { echo username=; echo password=; }; f'
+            git -C "$3" lfs install --local >/dev/null
+            git -C "$3" remote add origin "$1" 2>/dev/null || true
+            for try in 1 2 3 4; do
+              git -C "$3" fetch -q --depth 1 origin "$2" && git -C "$3" checkout -qf FETCH_HEAD && return
+              sleep $((try * 20))
+            done
+            return 1
+          }
+
+          echo "::group::Source Blender"
+          fetch "$url" "$commit" "$work/blender"
+          cd "$work/blender"
+          for lib in android_arm64 linux_x64; do
+            fetch "https://projects.blender.org/blender/lib-$lib.git" \
+              "$(git ls-tree HEAD "lib/$lib" | awk '{print $3}')" "lib/$lib"
+          done
+          ! head -c 40 release/datafiles/startup.blend | grep -q git-lfs || { echo "File LFS tidak terunduh"; exit 1; }
+          python3 "$here/brand.py" .
+          echo "::endgroup::"
+
+          echo "::group::Android SDK/NDK"
+          sdk=$HOME/android-sdk
+          ndk=$sdk/ndk/30.0.14904198-beta1
+          if [ ! -d "$ndk" ]; then
+            curl -fsSL --retry 4 -o "$work/ndk.zip" https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            mkdir -p "$sdk/ndk"
+            unzip -q "$work/ndk.zip" -d "$work/ndk"
+            mv "$work"/ndk/android-ndk-r30* "$ndk"
+            rm "$work/ndk.zip"
+          fi
+          manager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
+          (yes || true) | "$manager" --sdk_root="$sdk" "platforms;android-36" "build-tools;36.0.0" "platform-tools" >/dev/null
+          echo "::endgroup::"
+
+          unset ANDROID_HOME ANDROID_NDK_ROOT ANDROID_NDK_HOME ANDROID_NDK
+          export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+          echo "::group::Denoiser"
+          oidn=$(bash build_files/android/build_oidn.sh | sed -n 's/^BLENDER_ANDROID_OIDN_ROOT=//p')
+          [ -f "$oidn/lib/libOpenImageDenoise_core.a" ] || { echo "Denoiser gagal dibangun"; exit 1; }
+          echo "::endgroup::"
+
+          set +u; source build_files/android/env.sh; set -u
+          build=$work/build
+          cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/build_files/cmake/platform/platform_android_toolchain.cmake" \
+            -DANDROID_NDK_ROOT="$ndk" -DANDROID_OIDN_ROOT="$oidn" \
+            -DHOST_C_COMPILER="$ANDROID_HOST_CC" -DHOST_CXX_COMPILER="$ANDROID_HOST_CXX"
+          ninja -C "$build" gradle_assemble
+
+          mkdir -p "$here/../out"
+          apk=$here/../out/BlenderX.apk
+          cp "$build/gradle/app/build/outputs/apk/release/app-release.apk" "$apk"
+          "$sdk/build-tools/36.0.0/apksigner" verify "$apk"
+          "$sdk/build-tools/36.0.0/aapt2" dump badging "$apk" | grep -E "^package|application-label:|native-code" || true
+          ( cd "$here/../out" && sha256sum BlenderX.apk > BlenderX.apk.sha256 )
+          ls -lh "$apk"
+          BX_EOF_2
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - name: Siapkan alat dan ruang disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/hostedtoolcache/CodeQL /opt/ghc /usr/local/.ghcup
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-14 g++-14 ninja-build cmake ccache git-lfs patchelf zip unzip >/dev/null
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=4G" >> "$GITHUB_ENV"
+          df -h /
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/ccache
+          key: bx-ccache-${{ github.run_id }}
+          restore-keys: bx-ccache-
+      - name: Keystore (opsional)
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/bx.jks"
+            echo "BX_KEYSTORE=$RUNNER_TEMP/bx.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        env:
+          BX_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          BX_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: bash android/build.sh "$HOME/work"
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ccache
+          key: bx-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlenderX-apk
+          path: out/
+          compression-level: 0
+          retention-days: 14
